@@ -85,6 +85,16 @@ function albumArtOnCloudReply(payload, meta, body) {
     return;
   }
   albumArtSync.lastPushFailed = false;
+  // [ALBUMART-PAR] 2026-09-24 — ETT IDLE-SVAR ÄR INGEN KVITTENS.
+  // Molnet markerar sina egna tomgångs-svar: {"ok":true,"idle":true,...} (och "non_music") — de saknar
+  // has_bg/bridge_art, dvs bilden lagrades aldrig. Men de bär ändå need_album_art:false, och den raden
+  // togs förr som ett kvitto: ackedArtUri sattes och räknaren nollades. Nästa RIKTIGA push höll då inne
+  // bilden (albumArtWanted: varken need eller ny URI), molnet svarade has_bg:false och fick be om den
+  // med need_art=true — MÄTT 2026-09-24: idle-svar 17:31:01, riktig push utan bild 17:31:02, molnet bad
+  // 17:31:05, bilden framme först 17:31:07. Fem sekunder med förra låtens omslag på TV:n.
+  // En tomgångspush säger ingenting om den låt som spelas: hoppa över hela bokföringen. Transporten
+  // lyckades (lastPushFailed är redan nollad ovan), så ingen omsändning triggas i onödan.
+  if (r.idle === true || r.non_music === true) return;
   const before = `${albumArtSync.needArt}/${albumArtSync.needNext}/${albumArtSync.lastAckTrack}/${albumArtSync.lastAckNextTrack}`;
   if (typeof r.need_album_art === 'boolean') {
     albumArtSync.needArt = r.need_album_art;
