@@ -167,8 +167,12 @@ function pushAlbumArtWhenReady(rawUri, isNext) {
   if (!rawUri || albumArtB64Cache.has(rawUri) || albumArtInFlight.has(rawUri)) return;
   fetchAlbumArtBase64(rawUri).then((dataUrl) => {
     if (!dataUrl || !lastSonosEvent) return;
-    const stillCurrent = isNext ? (rawUri === cachedRawNextAlbumArtUri) : (rawUri === cachedRawAlbumArtUri);
-    if (!stillCurrent) return;
+    // [ALBUMART-PAR] Kravet är inte bara att omslaget är aktuellt, utan att den händelse vi tänker
+    // skicka FAKTISKT bär det. Under ett låtbyte är lastSonosEvent förra låten (eller IDLE) — då hade
+    // den här pushen parat ihop gammal låt med nytt omslag. Vi avstår; bilden följer med av sig själv
+    // i nästa riktiga utsändning, som bär rätt par.
+    const eventUri = isNext ? lastSonosEvent.rawNextAlbumArtUri : lastSonosEvent.rawAlbumArtUri;
+    if (eventUri !== rawUri) return;
     const prevSource = lastSonosEvent.source;
     lastSonosEvent.source = isNext ? 'next-albumart-update' : 'albumart-update';
     cloudPushState(lastSonosEvent);
@@ -647,18 +651,23 @@ let cloudPushStatus = { lastPushAt: null, lastPushType: null, statusCode: null, 
 function cloudPushState(eventData) {
   if (!cloudConfig.enabled || !cloudConfig.url || !cloudConfig.secret) return;
 
+  // [ALBUMART-PAR] Omslaget följer händelsen. Fallback till globalen bara för händelser som saknar
+  // stämpeln (komponerade före den här ändringen, eller byggda på annat håll) — aldrig som normalväg.
+  const artUri = eventData.rawAlbumArtUri ?? cachedRawAlbumArtUri;
+  const nextUri = eventData.rawNextAlbumArtUri ?? cachedRawNextAlbumArtUri;
+
   const payload = {
     trackName: eventData.trackName || null,
     artistName: eventData.artistName || null,
     albumName: eventData.albumName || null,
-    albumArtUri: cachedRawAlbumArtUri ? (cachedRawAlbumArtUri.startsWith('/') ? `http://${SONOS_IP}:1400${cachedRawAlbumArtUri}` : cachedRawAlbumArtUri) : null,
+    albumArtUri: artUri ? (artUri.startsWith('/') ? `http://${SONOS_IP}:1400${artUri}` : artUri) : null,
     playbackState: eventData.playbackState || null,
     positionMillis: eventData.positionMillis ?? null,
     durationMillis: eventData.durationMillis ?? null,
     pushedAt: Date.now(),
     nextTrackName: eventData.nextTrackName || null,
     nextArtistName: eventData.nextArtistName || null,
-    nextAlbumArtUri: cachedRawNextAlbumArtUri ? (cachedRawNextAlbumArtUri.startsWith('/') ? `http://${SONOS_IP}:1400${cachedRawNextAlbumArtUri}` : cachedRawNextAlbumArtUri) : null,
+    nextAlbumArtUri: nextUri ? (nextUri.startsWith('/') ? `http://${SONOS_IP}:1400${nextUri}` : nextUri) : null,
     volume: eventData.volume ?? null,
     mute: eventData.mute ?? null,
     bass: eventData.bass ?? null,
@@ -681,13 +690,13 @@ function cloudPushState(eventData) {
     currentPalette: eventData.currentPalette || cachedCurrentPalette || [],
     nextPalette: eventData.nextPalette || cachedNextPalette || [],
     // [ALBUMART-UPLOAD] molnet kan inte nå högtalarens LAN-URL — bilden följer med
-    albumArtBase64: albumArtForPush(cachedRawAlbumArtUri, 'art'),
-    nextAlbumArtBase64: albumArtForPush(cachedRawNextAlbumArtUri, 'next'),
+    albumArtBase64: albumArtForPush(artUri, 'art'),
+    nextAlbumArtBase64: albumArtForPush(nextUri, 'next'),
     source: eventData.source || null,
   };
 
   // State pushes har ingen rate-limit — de sker sällan ändå.
-  doCloudPush(cloudConfig.url, payload, 'state', { artUri: cachedRawAlbumArtUri, nextUri: cachedRawNextAlbumArtUri });   // [ALBUMART-UPLOAD]
+  doCloudPush(cloudConfig.url, payload, 'state', { artUri, nextUri });   // [ALBUMART-UPLOAD] meta = det som FAKTISKT skickades
 }
 
 // ── Position push (minimal payload) ──
@@ -1177,6 +1186,16 @@ function composeEventData(source, next) {
     groupName: cachedGroupName,
     currentPalette: cachedCurrentPalette,
     nextPalette: cachedNextPalette,
+    // [ALBUMART-PAR] 2026-09-24 — omslaget stämplas PÅ händelsen, inte läst ur globalen vid utskick.
+    // Vid varje låtbyte rapporterar Sonos TRANSITIONING; den vägen returnerar composeAndEmit utan att
+    // anropa emitSonosEvent, som är enda stället lastSonosEvent uppdateras. Den sparade händelsen står
+    // alltså kvar på FÖRRA låten (och blir 2 s senare ett IDLE-event). Samtidigt hämtas det nya
+    // omslaget — 0,5-1,5 s, mitt i fönstret — och hämtningens callback pushade lastSonosEvent medan
+    // bilden lästes ur globalen: gammal låt + nytt omslag. MÄTT 2026-09-24 17:09:41: "Emitting IDLE"
+    // följt av albumart-update vars molnsvar är {"idle":true} utan has_bg — den nyss hämtade bilden
+    // kastades. Vid nästa byte svarade molnet has_bg:false, dvs TV:n låg kvar på förra omslaget.
+    rawAlbumArtUri: cachedRawAlbumArtUri || null,
+    rawNextAlbumArtUri: cachedRawNextAlbumArtUri || null,
     timestamp: Date.now()
   };
 }
