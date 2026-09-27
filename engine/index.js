@@ -36,6 +36,23 @@ const albumArtSync = {
 // leveranser): efter så här många skickade bilder för samma omslag hålls den inne tills
 // omslaget byter eller en push går fel. Molnet har redan bytesen.
 const ALBUMART_MAX_SENDS = 3;
+// [ALBUMART-ENGANG] 2026-09-27 — SAMMA BYTES SKICKAS INTE TVA GANGER SAMTIDIGT.
+// Vid ett latbyte foder motorn tva pushar inom ~50 ms (t.ex. palette-update + upnp-event), och bada bar
+// omslaget: kvittensen fran den forsta har inte hunnit fram nar den andra byggs, sa grinden kan inte veta.
+// MATT 2026-09-27 over fyra latbyten: exakt tva fas 2-svar per byte, 1,1-1,5 s vardera och overlappande
+// (palette-update 1362 ms + upnp-event 1513 ms) — molnet bearbetade alltsa samma bild tva ganger parallellt.
+// Har raknas bytes som ar i luften per URI; en andra push slapper bilden och tar bara metadata.
+// Sakerhet: raknaren nollas pa svar OCH pa fel, och gar den forsta pushen inte fram satts lastPushFailed
+// (albumArtWanted -> true) sa nasta push bar bilden igen. Molnets need_album_art:true triggar dessutom
+// uppfoljningspushen som forut. Ingen tyst miss ar mojlig — till skillnad fran att halla inne bytes for
+// att lita pa molnets framjning, som mattes till promoted_next:true 0 av 22 (se minnet).
+const albumArtPushInFlight = new Map();   // rawUri -> antal pushar i luften som bar bytesen
+function albumArtInFlightAdd(uri) { if (uri) albumArtPushInFlight.set(uri, (albumArtPushInFlight.get(uri) || 0) + 1); }
+function albumArtInFlightDone(uri) {
+  if (!uri) return;
+  const n = (albumArtPushInFlight.get(uri) || 0) - 1;
+  if (n > 0) albumArtPushInFlight.set(uri, n); else albumArtPushInFlight.delete(uri);
+}
 let albumArtFollowUpTimer = null;
 
 function albumArtWanted(kind, rawUri) {
@@ -49,6 +66,9 @@ function albumArtForPush(rawUri, kind) {
   if (!albumArtWanted(kind, rawUri)) return null;
   const dataUrl = albumArtB64Cache.get(rawUri);
   if (!dataUrl) return null;
+  // [ALBUMART-ENGANG] Bytesen ar redan pa vag till molnet i en push som inte svarat an — skicka metadata
+  // och lat den forsta leveransen gora jobbet. Failar den satts lastPushFailed och nasta push bar bilden.
+  if (albumArtPushInFlight.has(rawUri)) return null;
   const sent = kind === 'next' ? albumArtSync.sentNext : albumArtSync.sentArt;
   if (sent.uri !== rawUri) { sent.uri = rawUri; sent.n = 0; sent.warned = false; }
   // Räknas vid SVARET (albumArtOnCloudReply), inte här — en startskur med flera pushar i luften
@@ -739,6 +759,12 @@ const cloudAgentHttp = new http.Agent({ keepAlive: true, maxSockets: 2, keepAliv
 
 function doCloudPush(url, payload, label, meta = null) {
   const body = JSON.stringify(payload);
+  // [ALBUMART-ENGANG] Vilka bytes bar den HAR pushen? Raknas ner i bade svars- och felvagen nedan.
+  const flightArt = payload.albumArtBase64 && meta ? meta.artUri : null;
+  const flightNext = payload.nextAlbumArtBase64 && meta ? meta.nextUri : null;
+  albumArtInFlightAdd(flightArt); albumArtInFlightAdd(flightNext);
+  let flightCleared = false;
+  const clearFlight = () => { if (flightCleared) return; flightCleared = true; albumArtInFlightDone(flightArt); albumArtInFlightDone(flightNext); };
   const parsed = new URL(url);
   const isHttps = parsed.protocol === 'https:';
   const deviceId = (sonosConfig && sonosConfig.sonosUuid) || 'default';
@@ -770,6 +796,7 @@ function doCloudPush(url, payload, label, meta = null) {
         error: isOk ? null : data.substring(0, 80),
         responseBody: data.substring(0, 80),
       };
+      clearFlight();   // [ALBUMART-ENGANG] fore kvittensen: uppfoljningspushen ska kunna bara bilden
       if (label === 'state') albumArtOnCloudReply(payload, meta, isOk ? data : null);   // [ALBUMART-UPLOAD]
       if (isOk) {
         log.debug(`☁️ [CLOUD-${label}] Push OK (${res.statusCode})`);
@@ -780,12 +807,15 @@ function doCloudPush(url, payload, label, meta = null) {
     });
   });
   req.on('error', (err) => {
+    clearFlight();   // [ALBUMART-ENGANG]
     cloudPushStatus = { lastPushAt: new Date().toISOString(), lastPushType: label, statusCode: null, ok: false, error: err.message, responseBody: null };
     log.error(`☁️ [CLOUD-${label}] Push error: ${err.message}`);
     if (label === 'state') albumArtOnCloudReply(payload, meta, null);   // [ALBUMART-UPLOAD]
   });
   req.on('timeout', () => {
     req.destroy();
+    clearFlight();   // [ALBUMART-ENGANG] explicit: destroy() ger normalt ett 'error' som ocksa nollar, men raknaren
+                     // far ALDRIG lacka — en kvarhangande post skulle blockera just den bildens bytes for alltid.
     cloudPushStatus = { lastPushAt: new Date().toISOString(), lastPushType: label, statusCode: null, ok: false, error: 'Timeout', responseBody: null };
     log.warn(`☁️ [CLOUD-${label}] Push timeout`);
     if (label === 'state') albumArtOnCloudReply(payload, meta, null);   // [ALBUMART-UPLOAD]
