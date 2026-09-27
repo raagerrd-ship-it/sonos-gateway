@@ -36,12 +36,30 @@ const albumArtSync = {
 // leveranser): efter så här många skickade bilder för samma omslag hålls den inne tills
 // omslaget byter eller en push går fel. Molnet har redan bytesen.
 const ALBUMART_MAX_SENDS = 3;
+// [ALBUMART-PROMOTE] 2026-09-24 → 09-27. Bytesen molnet har kvitterat, oavsett om det var som `art` eller
+// `next`. Kvittensen bokfordes forr per ROLL (ackedArtUri / ackedNextUri), och nasta lats omslag blir
+// nuvarandes vid bytet — dvs exakt samma bytes bytte roll och raknades da som olevererade. Foljden: vid varje
+// latbyte laddades en bild molnet redan hade upp IGEN, tva ganger (palette-update + upnp-event), och molnet
+// lade 1-2,5 s pa att bearbeta den i fas 2. MATT 2026-09-27: "Rockin' All Over The World" kvitterades som
+// ack_next, och vid bytet kom {"phase":2,"duration_ms":959} + {"phase":2,"duration_ms":994}. Bakgrunden kunde
+// darmed aldrig skifta direkt, fast bilden lag klar i molnet.
+// Med den har mangden skickas metadata i fas 1 (~200-300 ms) och molnet framjar sitt lagrade nasta-omslag.
+// Sakerhetsnatet ar oforandrat: sager molnet need_album_art:true gar bytesen ivag i uppfoljningspushen.
+const albumArtAckedUris = new Set();
+const ALBUMART_ACKED_MAX = 6;
+function albumArtNoteAcked(uri) {
+  if (!uri) return;
+  albumArtAckedUris.delete(uri); albumArtAckedUris.add(uri);   // senast kvitterad sist
+  while (albumArtAckedUris.size > ALBUMART_ACKED_MAX) albumArtAckedUris.delete(albumArtAckedUris.keys().next().value);
+}
 let albumArtFollowUpTimer = null;
 
 function albumArtWanted(kind, rawUri) {
   const need = kind === 'next' ? albumArtSync.needNext : albumArtSync.needArt;
-  const acked = kind === 'next' ? albumArtSync.ackedNextUri : albumArtSync.ackedArtUri;
-  return need || rawUri !== acked || albumArtSync.lastPushFailed;
+  if (need || albumArtSync.lastPushFailed) return true;   // molnet ber, eller forra pushen gick inte fram
+  // [ALBUMART-PROMOTE] Rollen spelar ingen roll for BYTESEN: har molnet kvitterat den har URI:n en gang har
+  // det bilden. Vid ett latbyte betyder det att nasta-omslaget bara behover framjas, inte laddas upp igen.
+  return !albumArtAckedUris.has(rawUri);
 }
 
 function albumArtForPush(rawUri, kind) {
@@ -100,14 +118,14 @@ function albumArtOnCloudReply(payload, meta, body) {
     albumArtSync.needArt = r.need_album_art;
     if (payload.albumArtBase64 && meta && meta.artUri && meta.artUri === albumArtSync.sentArt.uri) {
       if (r.need_album_art) albumArtSync.sentArt.n++;   // levererad men inte kvitterad
-      else { albumArtSync.ackedArtUri = meta.artUri; albumArtSync.sentArt.n = 0; albumArtSync.sentArt.warned = false; }
+      else { albumArtSync.ackedArtUri = meta.artUri; albumArtNoteAcked(meta.artUri); albumArtSync.sentArt.n = 0; albumArtSync.sentArt.warned = false; }
     }
   }
   if (typeof r.need_next_album_art === 'boolean') {
     albumArtSync.needNext = r.need_next_album_art;
     if (payload.nextAlbumArtBase64 && meta && meta.nextUri && meta.nextUri === albumArtSync.sentNext.uri) {
       if (r.need_next_album_art) albumArtSync.sentNext.n++;
-      else { albumArtSync.ackedNextUri = meta.nextUri; albumArtSync.sentNext.n = 0; albumArtSync.sentNext.warned = false; }
+      else { albumArtSync.ackedNextUri = meta.nextUri; albumArtNoteAcked(meta.nextUri); albumArtSync.sentNext.n = 0; albumArtSync.sentNext.warned = false; }
     }
   }
   if (r.ack_track !== undefined) albumArtSync.lastAckTrack = r.ack_track;
