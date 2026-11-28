@@ -6,6 +6,7 @@ const https = require('https');
 const os = require('os');
 const { discoverSonos, discoverRooms, fetchZoneTopology } = require('./discover');
 const { extractPalette, pushHueHistory, getHueHistory, clearHueHistory } = require('./palette');
+const { createRooms } = require('./rooms');
 
 // [ALBUMART-UPLOAD] 2026-09-18 — omslaget skickas som base64 till molnet.
 // Molnet (sonos-bridge-push) kan inte nå högtalarens LAN-URL (http://<sonos>:1400/getaa…),
@@ -1601,6 +1602,9 @@ function switchSonosIP(newIp, name, uuid) {
   subscribeSonosEvents();
 }
 
+// ============ Alla rum (rooms.js) ============
+const roomsTracker = createRooms({ log, port: PORT, getNetworkIP, parseLastChange, extractDidl, extractTag, parseTime, discoverRooms, fetchZoneTopology });
+
 // ============ HTTP Server ============
 
 const MAX_BODY_SIZE = 10 * 1024;
@@ -1663,7 +1667,7 @@ const server = http.createServer(async (req, res) => {
         let status = 'ok';
         if (rssMB > 100) status = 'degraded';
         if (!sonosSubscriptionSID) status = 'degraded';
-        const events = { ...eventStats, rcSubscribed: !!subs.rc.sid, lastEventAt: lastStateChangeAt ? new Date(lastStateChangeAt).toISOString() : null, positionAnchors: pos.anchors, positionDriftMs: pos.driftMs };
+        const events = { ...eventStats, rooms: roomsTracker.health(), rcSubscribed: !!subs.rc.sid, lastEventAt: lastStateChangeAt ? new Date(lastStateChangeAt).toISOString() : null, positionAnchors: pos.anchors, positionDriftMs: pos.driftMs };
         sendJson(res, {
           status,
           service: 'sonos-buddy-engine',
@@ -1828,6 +1832,29 @@ const server = http.createServer(async (req, res) => {
       }
       
       // GET /api/status (alias: /api/sonos — bakåtkompatibel)
+      // GET /api/rooms — alla rum (rooms.js), GET /api/rooms/events — SSE per ändring
+      if (req.method === 'GET' && pathname === '/api/rooms') {
+        sendJson(res, roomsTracker.snapshot());
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/rooms/events') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'Access-Control-Allow-Origin': '*' });
+        roomsTracker.addClient(res);
+        return;
+      }
+      // NOTIFY /api/rooms-callback/<uuid>/<avt|rc> — rummens event
+      if (req.method === 'NOTIFY' && pathname.startsWith('/api/rooms-callback/')) {
+        const [, , , uuid, kind] = pathname.split('/');
+        const chunks = []; let bytes = 0;
+        req.on('data', chunk => { bytes += chunk.length; if (bytes <= NOTIFY_MAX_BYTES) chunks.push(chunk); });
+        req.on('end', () => {
+          res.writeHead(200); res.end();
+          if (bytes > NOTIFY_MAX_BYTES || (kind !== 'avt' && kind !== 'rc')) return;
+          try { roomsTracker.onNotify(decodeURIComponent(uuid || ''), kind, Buffer.concat(chunks).toString('utf8')); } catch (e) { log.warn(`⚠️ [ROOMS] event: ${e.message}`); }
+        });
+        return;
+      }
+
       if (req.method === 'GET' && (pathname === '/api/status' || pathname === '/api/sonos')) {
         // Svaret byggs ur eventtillståndet + beräknad position: inga SOAP-anrop,
         // ~0 ms, alltid färskt. ?fresh=1 tvingar en full SOAP-synk först.
@@ -2010,6 +2037,9 @@ async function main() {
   startEventEngine();
   log.info(`📡 [SONOS] Position broadcast started`);
 
+  // Alla rum vid sidan om huvudrummet
+  roomsTracker.start([SONOS_IP, ...(sonosConfig.knownDevices || []).map(d => d.ip)]);
+
   // Spotify audio-features (client-credentials, optional)
   try { spotify.init(log); log.info(`🎧 [SPOTIFY] Module initialized (${spotify.getSpotifyStatus().configured ? 'configured' : 'not configured'})`); } catch (e) { log.warn(`[SPOTIFY] init failed: ${e.message}`); }
 
@@ -2035,6 +2065,7 @@ async function main() {
     // Unsubscribe from Sonos events (båda tjänsterna)
     unsubscribeService('avt');
     unsubscribeService('rc');
+    roomsTracker.stop();
     if (resyncTimer) clearTimeout(resyncTimer);
     if (sanityTimer) clearInterval(sanityTimer);
     server.close(() => {

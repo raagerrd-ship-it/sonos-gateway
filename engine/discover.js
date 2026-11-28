@@ -165,7 +165,7 @@ function fetchZoneTopology(ip, port = 1400) {
             const coordAttr = attrs.match(/Coordinator="([^"]+)"/);
             if (!coordAttr) continue;
             const coordinatorUuid = coordAttr[1];
-            const memberRe = /<ZoneGroupMember\s+([^/]*)\/?>/g;
+            const memberRe = /<ZoneGroupMember\s+([^>]*?)\/?>/g;   // inte [^/]*: Location-URL:en innehåller '/' (då hittades inga rum alls)
             let mm;
             const members = [];
             let coordinator = null;
